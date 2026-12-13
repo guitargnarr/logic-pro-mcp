@@ -174,22 +174,40 @@ actor AccessibilityChannel: Channel {
 
     /// Locate by writing the LCD's position sliders (Logic Pro 12: AXSlider "bar"/"beat"/"division"/"tick").
     private func gotoBar(params: [String: String]) -> ChannelResult {
-        guard let barStr = params["bar"], let bar = Int(barStr), bar >= 1 else {
+        // transport.goto_position arrives as {position: "BAR.1.1.1"} (TransportDispatcher), nav.goto_bar as {bar}: read
+        // either. Before 2026-12-13 a position was refused here and the router fell to the CGEvent key (47 is the
+        // period key, Logic's one-bar forward), so every locate moved the playhead one bar and reported success.
+        let barStr = params["bar"] ?? params["position"]?.split(separator: ".").first.map(String.init)
+        guard let barStr, let bar = Int(barStr), bar >= 1 else {
             return .error("Missing or invalid 'bar' parameter")
         }
-        guard let transport = AXLogicProElements.getTransportBar() else {
-            return .error("Cannot locate transport bar")
+        // Logic 12's playhead fields: window > AXToolbar "Control Bar" > group > "Transport Display" > "Playhead Position" >
+        // AXSlider bar/beat/division/tick (read 2026-12-13). getTransportBar() answers another group with no sliders, and
+        // the cycle locators carry bar/beat fields of their own, so the playhead's own group is the one written.
+        guard let window = AXLogicProElements.mainWindow(),
+              let playhead = AXHelpers.findDescendant(of: window, role: kAXGroupRole, description: "Playhead Position", maxDepth: 6)
+        else {
+            return .error("Cannot locate the LCD's Playhead Position (is the Custom LCD on the control bar?)")
         }
-        let sliders = AXHelpers.findAllDescendants(of: transport, role: kAXSliderRole, maxDepth: 4)
+        let sliders = AXHelpers.findAllDescendants(of: playhead, role: kAXSliderRole, maxDepth: 2)
         var wrote = false
         let wanted: [String: Int] = ["bar": bar, "beat": 1, "division": 1, "tick": 1]
+        // Logic moves an LCD field one unit toward the written value per write (2026-12-13: at bar 3, writing 1 read 2,
+        // writing 1 again read 1), so write until the field reads the target.
+        var reached = false
         for slider in sliders {
             let desc = AXHelpers.getDescription(slider)?.lowercased() ?? ""
-            if let v = wanted[desc] {
-                if AXHelpers.setAttribute(slider, kAXValueAttribute, NSNumber(value: Double(v))) && desc == "bar" { wrote = true }
+            guard let v = wanted[desc] else { continue }
+            var ok = false
+            for _ in 0..<900 {
+                if let cur = (AXHelpers.getValue(slider) as? NSNumber)?.intValue, cur == v { ok = true; break }
+                guard AXHelpers.setAttribute(slider, kAXValueAttribute, NSNumber(value: Double(v))) else { break }
+                usleep(20_000)
             }
+            if desc == "bar" { wrote = true; reached = ok }
         }
-        return wrote ? .success("{\"bar\":\(bar)}") : .error("Cannot locate the bar slider")
+        if !wrote { return .error("Cannot locate the bar slider") }
+        return reached ? .success("{\"bar\":\(bar)}") : .error("The playhead did not reach bar \(bar)")
     }
 
     private func setCycleRange(params: [String: String]) -> ChannelResult {
