@@ -41,7 +41,10 @@ enum AXValueExtractors {
         }
         // Some buttons use string "1"/"0"
         if let str = value as? String {
-            return str == "1" || str.lowercased() == "true"
+            // Logic Pro 12's control-bar record button answers "on"/"off" (seen 2026-11-04: a cycle recording ran
+            // four takes and the bridge reported record off throughout, so nothing was filmed)
+            let v = str.lowercased()
+            return v == "1" || v == "true" || v == "on" || v == "yes"
         }
         return nil
     }
